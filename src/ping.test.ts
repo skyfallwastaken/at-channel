@@ -69,9 +69,13 @@ test("postPing waits for file_shared events, then runs onFilesAttached", async (
   notifyFileShared("C_OTHER", "F2"); // wrong channel, ignored
   await Bun.sleep(20);
   expect(attached).toBeUndefined();
+  calls.push("landed");
   notifyFileShared("C1", "F2");
   expect(await run).toBe("1.0");
   expect(attached).toBe(true);
   expect(calls).not.toContain("history");
+  // Attaching files reverts the ping to its posted payload, so the clean-up
+  // update must run again after they land.
+  expect(calls.slice(calls.indexOf("landed"))).toContain("update");
   expect(performance.now() - t0).toBeLessThan(1000);
 });

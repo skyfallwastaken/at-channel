@@ -123,21 +123,25 @@ export async function postPing(
   });
   if (!posted.ts) throw new Error("Failed to send ping");
   const ts = posted.ts;
+  const cleanUp = () =>
+    client.chat.update({
+      channel,
+      ts,
+      ...final,
+      text: [final.text, ...filePermalinks].join(" "),
+    });
   const side = Promise.all([
     onPosted?.(ts),
     (async () => {
-      const attached = files.length
-        ? await waitForFiles(client, channel, ts, files)
-        : true;
-      await onFilesAttached?.(ts, attached);
+      if (!files.length) return onFilesAttached?.(ts, true);
+      const attached = await waitForFiles(client, channel, ts, files);
+      // Attaching the files re-renders the ping from the postMessage payload,
+      // undoing the clean-up (the attachment and its body reappear), so
+      // clean up again once they have landed.
+      await Promise.all([cleanUp(), onFilesAttached?.(ts, attached)]);
     })(),
   ]);
-  await client.chat.update({
-    channel,
-    ts,
-    ...final,
-    text: [final.text, ...filePermalinks].join(" "),
-  });
+  await cleanUp();
   await side;
   return ts;
 }
