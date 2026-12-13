@@ -28,8 +28,14 @@ import {
   type PingFile,
 } from "./ping";
 import { fixChannelRefs, warmChannelCache } from "./channelRefs";
-import { db, adminsTable, pingsTable, pingPermsTable } from "./db";
-import { and, eq, sql } from "drizzle-orm";
+import {
+  db,
+  adminsTable,
+  pingsTable,
+  pingPermsTable,
+  leaderboardBansTable,
+} from "./db";
+import { and, desc, eq, ne, notInArray, sql } from "drizzle-orm";
 import { LogSnag } from "@logsnag/node";
 import type Slack from "@slack/bolt";
 import { stripIndents } from "common-tags";
@@ -464,6 +470,87 @@ async function listChannelPingersCommand({
   }
 }
 
+const MENTION_RE = /^<@([UW][A-Z0-9]+)(\|[^>]+)?>$/;
+
+async function isAdmin(userId: string) {
+  const [admin] = await db
+    .select()
+    .from(adminsTable)
+    .where(eq(adminsTable.userId, userId));
+  return admin != null;
+}
+
+// Admin-only `ban`/`unban`/`bans` subcommands of the leaderboard command.
+// Returns false when the text isn't a ban subcommand or the caller isn't an
+// admin, so non-admins just get the normal leaderboard and never learn the
+// subcommands exist. Banned users are never told.
+async function leaderboardBanCommand(
+  userId: string,
+  text: string,
+  respond: SlackCommandMiddlewareArgs["respond"],
+): Promise<boolean> {
+  const [sub, mention, ...rest] = text.split(/\s+/);
+  const verb = sub?.toLowerCase();
+  if (verb !== "ban" && verb !== "unban" && verb !== "bans") return false;
+  if (!(await isAdmin(userId))) return false;
+
+  if (verb === "bans") {
+    const bans = await db
+      .select()
+      .from(leaderboardBansTable)
+      .orderBy(desc(leaderboardBansTable.bannedAt));
+    const lines = bans.map(
+      (b) =>
+        `• <@${b.slackId}> by <@${b.bannedBy}> <!date^${Math.floor(b.bannedAt / 1000)}^{date_short}|${new Date(b.bannedAt).toISOString()}>${b.reason ? `: ${b.reason}` : ""}`,
+    );
+    await respond({
+      text: bans.length
+        ? `:tw_no_entry: *${bans.length} leaderboard bans*\n${lines.join("\n")}`
+        : "No one is banned from the leaderboard.",
+      response_type: "ephemeral",
+    });
+    return true;
+  }
+
+  const targetId = mention?.match(MENTION_RE)?.[1];
+  if (!targetId) {
+    await respond({
+      text: `:tw_warning: Usage: \`${AT_CHANNEL_LEADERBOARD_NAME} ${verb} @user${verb === "ban" ? " [reason]" : ""}\``,
+      response_type: "ephemeral",
+    });
+    return true;
+  }
+
+  if (verb === "ban") {
+    const reason = rest.join(" ").trim() || null;
+    await db
+      .insert(leaderboardBansTable)
+      .values({ slackId: targetId, bannedBy: userId, reason, bannedAt: Date.now() })
+      .onConflictDoUpdate({
+        target: leaderboardBansTable.slackId,
+        set: { bannedBy: userId, reason, bannedAt: Date.now() },
+      });
+    logger.info(`${userId} banned ${targetId} from the leaderboard: ${reason}`);
+    await respond({
+      text: `:tw_no_entry: <@${targetId}> is now hidden from the leaderboard. They won't be told.`,
+      response_type: "ephemeral",
+    });
+  } else {
+    const removed = await db
+      .delete(leaderboardBansTable)
+      .where(eq(leaderboardBansTable.slackId, targetId))
+      .returning();
+    logger.info(`${userId} unbanned ${targetId} from the leaderboard`);
+    await respond({
+      text: removed.length
+        ? `:tw_white_check_mark: <@${targetId}> is back on the leaderboard.`
+        : `:tw_warning: <@${targetId}> wasn't banned from the leaderboard.`,
+      response_type: "ephemeral",
+    });
+  }
+  return true;
+}
+
 async function leaderboardCommand({
   command,
   ack,
@@ -476,10 +563,19 @@ async function leaderboardCommand({
   const { user_id: userId } = command;
   const { text: target } = payload;
   const trimmedTarget = target.trim();
-  const match = trimmedTarget.match(/^<@([UW][A-Z0-9]+)(\|[^>]+)?>$/);
+  const match = trimmedTarget.match(MENTION_RE);
   const targetId = match ? match[1] : null;
 
   try {
+    if (await leaderboardBanCommand(userId, trimmedTarget, respond)) return;
+
+    // Banned users are hidden from everyone except themselves, so from their
+    // point of view nothing has changed.
+    const hiddenUsers = db
+      .select({ slackId: leaderboardBansTable.slackId })
+      .from(leaderboardBansTable)
+      .where(ne(leaderboardBansTable.slackId, userId));
+
     const leaderboard = await db
       .select({
         slackId: pingsTable.slackId,
@@ -488,6 +584,7 @@ async function leaderboardCommand({
         totalCount: sql<number>`COUNT(*)`,
       })
       .from(pingsTable)
+      .where(notInArray(pingsTable.slackId, hiddenUsers))
       .groupBy(pingsTable.slackId)
       .orderBy(sql`COUNT(*) DESC`);
 

@@ -16,4 +16,5 @@ export {
   pingsTable,
   pingPermsTable,
   userTokensTable,
+  leaderboardBansTable,
 } from "./schema";
