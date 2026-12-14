@@ -42,3 +42,13 @@ test("release gives back an unused slot; peek never takes one", async () => {
   slots[0]!.ok && slots[0]!.release();
   expect((await take("U1")).ok).toBe(true);
 });
+
+test("retry time waits until enough pings age out, not just the oldest", async () => {
+  const c = clock();
+  const hour = 3_600_000;
+  const recent = [c.now() - 20 * hour, ...Array.from({ length: 100 }, (_, i) => c.now() - 2 * hour - i)];
+  const take = createPingLimiter(async () => recent, c.now);
+  const r = await take("U1");
+  expect(r).toMatchObject({ ok: false, label: "day" });
+  expect(!r.ok && r.retryAfterMs).toBeGreaterThan(21 * hour);
+});

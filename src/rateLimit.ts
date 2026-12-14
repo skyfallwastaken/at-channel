@@ -42,7 +42,10 @@ export function createPingLimiter(
       if (inWindow.length >= max) {
         return {
           ok: false,
-          retryAfterMs: Math.min(...inWindow) + windowMs - t,
+          retryAfterMs:
+            inWindow.sort((a, b) => a - b)[inWindow.length - max]! +
+            windowMs -
+            t,
           label,
         };
       }
