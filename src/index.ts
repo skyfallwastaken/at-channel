@@ -28,6 +28,7 @@ import {
   type PingFile,
 } from "./ping";
 import { fixChannelRefs, warmChannelCache } from "./channelRefs";
+import { createPingLimiter, rateLimitMessage } from "./rateLimit";
 import {
   db,
   adminsTable,
@@ -35,7 +36,7 @@ import {
   pingPermsTable,
   leaderboardBansTable,
 } from "./db";
-import { and, desc, eq, ne, notInArray, sql } from "drizzle-orm";
+import { and, desc, eq, gt, ne, notInArray, sql } from "drizzle-orm";
 import { LogSnag } from "@logsnag/node";
 import type Slack from "@slack/bolt";
 import { stripIndents } from "common-tags";
@@ -79,6 +80,30 @@ async function getSenderProfile(
     avatar:
       user?.user?.profile?.image_original || user?.user?.profile?.image_512,
   };
+}
+
+const takePingSlotFor = createPingLimiter(async (userId, sinceMs) => {
+  const rows = await db
+    .select({ ts: pingsTable.ts })
+    .from(pingsTable)
+    .where(
+      and(
+        eq(pingsTable.slackId, userId),
+        gt(pingsTable.ts, (sinceMs / 1000).toFixed(6)),
+      ),
+    );
+  return rows.map((r) => Number.parseFloat(r.ts) * 1000);
+});
+
+async function takePingSlot(userId: string, opts?: { peek?: boolean }) {
+  const [admin] = await db
+    .select()
+    .from(adminsTable)
+    .where(eq(adminsTable.userId, userId));
+  if (admin) return { ok: true as const, release: () => {} };
+  const slot = await takePingSlotFor(userId, opts);
+  if (!slot.ok) logger.info(`${userId} hit the per-${slot.label} ping limit`);
+  return slot;
 }
 
 async function sendPing(
@@ -154,8 +179,19 @@ async function pingCommand(
     `${rayId}: /${pingType} from ${userId} in ${channelId}: ${JSON.stringify(message)}`,
   );
 
+  const slot = await takePingSlot(userId);
+  if (!slot.ok) {
+    await respond({
+      text: rateLimitMessage(slot.retryAfterMs, slot.label),
+      response_type: "ephemeral",
+    }).catch(() => {});
+    return;
+  }
+
+  let sent = false;
   try {
     if (!(await hasPerms(userId, channelId, client))) {
+      slot.release();
       await respond({
         text: stripIndents`
           :tw_warning: *You need to be a channel manager to use this command.*
@@ -181,6 +217,7 @@ async function pingCommand(
       {
         profile,
         onPosted: async (ts) => {
+          sent = true;
           sub.result = await subscribeToThread(userId, channelId, ts);
         },
       },
@@ -194,6 +231,7 @@ async function pingCommand(
       response_type: "ephemeral",
     }).catch(() => {});
   } catch (e) {
+    if (!sent) slot.release();
     console.log(e);
     logger.error(`${rayId}: Failed to send ping: ${e}`);
     const errorMessage = generatePingErrorMessage(
@@ -846,6 +884,32 @@ const NO_PERMS_MESSAGE = stripIndents`
 
 const PING_PLACEHOLDER = "<!ping>";
 
+function mergeRichText(
+  blocks: { type?: string }[],
+): Slack.types.RichTextBlock | undefined {
+  const elements: unknown[] = [];
+  let found = false;
+  for (const b of blocks) {
+    if (b.type === "rich_text") {
+      found = true;
+      elements.push(...(b as Slack.types.RichTextBlock).elements);
+    } else if (b.type === "header") {
+      const text = (b as { text?: { text?: string } }).text?.text ?? "";
+      const level = (b as { level?: number }).level;
+      elements.push({
+        type: "rich_text_header",
+        ...(level ? { level } : {}),
+        elements: [{ type: "text", text }],
+      });
+    } else if (b.type === "divider") {
+      elements.push({ type: "rich_text_divider" });
+    }
+  }
+  return found
+    ? ({ type: "rich_text", elements } as Slack.types.RichTextBlock)
+    : undefined;
+}
+
 async function loadMentionPing(
   client: Slack.webApi.WebClient,
   channelId: string,
@@ -861,9 +925,7 @@ async function loadMentionPing(
   const original = history.messages?.[0];
   if (!original || original.ts !== ts) return null;
 
-  const richText = original.blocks?.find((b) => b.type === "rich_text") as
-    | Slack.types.RichTextBlock
-    | undefined;
+  const richText = mergeRichText(original.blocks ?? []);
   const message = (
     richText ? richTextBlockToMrkdwn(richText) : (original.text ?? "")
   )
@@ -963,6 +1025,12 @@ app.event("app_mention", async ({ event, client }) => {
       return;
     }
 
+    const peek = await takePingSlot(userId, { peek: true });
+    if (!peek.ok) {
+      await ephemeral(rateLimitMessage(peek.retryAfterMs, peek.label));
+      return;
+    }
+
     if (!(await hasPerms(userId, channelId, client))) {
       await ephemeral(NO_PERMS_MESSAGE);
       logger.debug(`${rayId}: ${userId} mentioned the bot without perms`);
@@ -1029,14 +1097,25 @@ app.action(/^send_mention_ping_(channel|here)$/, async ({ ack, body, action, res
   ) as { channelId: string; ts: string; userId: string; type: "channel" | "here" };
   if (body.user.id !== userId) return;
 
+  const slot = await takePingSlot(userId);
+  if (!slot.ok) {
+    await respond({
+      text: rateLimitMessage(slot.retryAfterMs, slot.label),
+      replace_original: true,
+    }).catch(() => {});
+    return;
+  }
+
   try {
     if (!(await hasPerms(userId, channelId, client))) {
+      slot.release();
       await respond({ text: NO_PERMS_MESSAGE, replace_original: true });
       return;
     }
     const profile = getSenderProfile(client, userId);
     const ping = await loadMentionPing(client, channelId, ts);
     if (!ping) {
+      slot.release();
       await respond({
         text: ":tw_warning: I can't find your original message any more, so nothing was sent.",
         replace_original: true,

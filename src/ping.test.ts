@@ -79,3 +79,38 @@ test("postPing waits for file_shared events, then runs onFilesAttached", async (
   expect(calls.slice(calls.indexOf("landed"))).toContain("update");
   expect(performance.now() - t0).toBeLessThan(1000);
 });
+
+test("headings and dividers become native header and divider blocks", () => {
+  const { buildPingMessage, richTextWithBroadcast } = require("./ping");
+  const block = { type: "rich_text", elements: [
+    { type: "rich_text_section", elements: [{ type: "user", user_id: "UBOT" }, { type: "text", text: "\n" }] },
+    { type: "rich_text_header", level: 1, elements: [{ type: "text", text: "Big news " }, { type: "emoji", name: "tada" }] },
+    { type: "rich_text_divider" },
+    { type: "rich_text_section", elements: [{ type: "text", text: "body" }] },
+  ] };
+  const rt = richTextWithBroadcast(block, "UBOT", "channel");
+  const { final } = buildPingMessage("channel", "x", rt);
+  expect(final.blocks).toEqual([
+    { type: "rich_text", elements: [{ type: "rich_text_section", elements: [{ type: "broadcast", range: "channel" }, { type: "text", text: "\n" }] }] },
+    { type: "header", text: { type: "plain_text", text: "Big news :tada:", emoji: true }, level: 1 },
+    { type: "divider" },
+    { type: "rich_text", elements: [{ type: "rich_text_section", elements: [{ type: "text", text: "body" }] }] },
+  ]);
+});
+
+test("a heading too long for a header block stays as a bold line", () => {
+  const { toPostableBlocks } = require("./ping");
+  const long = "h".repeat(151);
+  const out = toPostableBlocks({ type: "rich_text", elements: [{ type: "rich_text_header", elements: [{ type: "text", text: long }] }] });
+  expect(out).toEqual([{ type: "rich_text", elements: [{ type: "rich_text_section", elements: [{ type: "text", text: long, style: { bold: true } }, { type: "text", text: "\n" }] }] }]);
+});
+
+test("richTextBlockToMrkdwn keeps header text", () => {
+  const { richTextBlockToMrkdwn } = require("./richText");
+  const block = { type: "rich_text", elements: [
+    { type: "rich_text_header", elements: [{ type: "text", text: "Big news" }] },
+    { type: "rich_text_section", elements: [{ type: "text", text: "body" }] },
+  ] };
+  expect(richTextBlockToMrkdwn(block)).toBe("*Big news*\nbody");
+  expect(richTextBlockToMrkdwn({ type: "rich_text", elements: [{ type: "rich_text_divider" }] })).toBe("———\n");
+});

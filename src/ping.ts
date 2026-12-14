@@ -21,6 +21,77 @@ const section = (text: string): Slack.types.SectionBlock => ({
   text: { type: "mrkdwn", text, verbatim: true },
 });
 
+const RICH_TEXT_ELEMENTS = new Set([
+  "rich_text_section",
+  "rich_text_list",
+  "rich_text_preformatted",
+  "rich_text_quote",
+]);
+const HEADER_MAX = 150;
+
+const plainText = (elements: Slack.types.RichTextElement[]) =>
+  elements
+    .map((e) => {
+      if (e.type === "text") return e.text;
+      if (e.type === "emoji") return `:${e.name}:`;
+      if (e.type === "link") return e.text || e.url;
+      if (e.type === "broadcast") return `@${e.range}`;
+      return "";
+    })
+    .join("")
+    .replace(/\s+/g, " ")
+    .trim();
+
+const boldLine = (
+  elements: Slack.types.RichTextElement[],
+): Slack.types.RichTextSection => ({
+  type: "rich_text_section",
+  elements: [
+    ...elements.map((e) =>
+      e.type === "text" ? { ...e, style: { ...e.style, bold: true } } : e,
+    ),
+    { type: "text", text: "\n" },
+  ],
+});
+
+export function toPostableBlocks(block: RichText): Block[] {
+  if (block.elements.every((el) => RICH_TEXT_ELEMENTS.has(el.type)))
+    return [block];
+  const blocks: Block[] = [];
+  let run: RichText["elements"] = [];
+  const flush = () => {
+    if (run.length) blocks.push({ ...block, elements: run });
+    run = [];
+  };
+  for (const el of block.elements) {
+    const type: string = el.type;
+    const inner = (el as { elements?: Slack.types.RichTextElement[] }).elements;
+    const level = (el as { level?: number }).level;
+    if (RICH_TEXT_ELEMENTS.has(type)) {
+      run.push(el);
+    } else if (type.includes("divider")) {
+      flush();
+      blocks.push({ type: "divider" });
+    } else if (type === "rich_text_header" && inner) {
+      const text = plainText(inner);
+      if (text.length > HEADER_MAX) {
+        run.push(boldLine(inner));
+      } else if (text) {
+        flush();
+        blocks.push({
+          type: "header",
+          text: { type: "plain_text", text, emoji: true },
+          ...(level ? { level } : {}),
+        } as Block);
+      }
+    } else if (inner) {
+      run.push(boldLine(inner));
+    }
+  }
+  flush();
+  return blocks;
+}
+
 export function buildPingMessage(
   type: "channel" | "here",
   message: string,
@@ -31,7 +102,9 @@ export function buildPingMessage(
   const withPlain = message.replaceAll(token, plain);
   const body = withPlain.includes(plain) ? withPlain : `${plain} ${withPlain}`;
   const withToken = body.replaceAll(plain, token);
-  const bodyBlock: Block = richText ?? section(withToken);
+  const bodyBlocks: Block[] = richText
+    ? toPostableBlocks(richText)
+    : [section(withToken)];
 
   return {
     // chat.postMessage: mention inside an attachment so it notifies.
@@ -42,7 +115,12 @@ export function buildPingMessage(
     // chat.update: clean layout, mention in the block, plain `text`, no attachment.
     final: {
       text: body,
-      blocks: [bodyBlock],
+      blocks: bodyBlocks,
+      attachments: [],
+    },
+    plainFinal: {
+      text: body,
+      blocks: [section(withToken)] as Block[],
       attachments: [],
     },
   };
@@ -112,7 +190,11 @@ export async function postPing(
 ) {
   const { richText, files = [], onPosted, onFilesAttached, ...rest } = extra;
   const filePermalinks = files.map((f) => f.permalink);
-  const { initial, final } = buildPingMessage(type, message, richText);
+  const { initial, final, plainFinal } = buildPingMessage(
+    type,
+    message,
+    richText,
+  );
   const posted = await client.chat.postMessage({
     channel,
     ...rest,
@@ -123,13 +205,22 @@ export async function postPing(
   });
   if (!posted.ts) throw new Error("Failed to send ping");
   const ts = posted.ts;
-  const cleanUp = () =>
-    client.chat.update({
-      channel,
-      ts,
-      ...final,
-      text: [final.text, ...filePermalinks].join(" "),
-    });
+  let body = final;
+  const cleanUp = async (): Promise<unknown> => {
+    try {
+      return await client.chat.update({
+        channel,
+        ts,
+        ...body,
+        text: [body.text, ...filePermalinks].join(" "),
+      });
+    } catch (e) {
+      const code = (e as { data?: { error?: string } }).data?.error;
+      if (code !== "invalid_blocks" || body === plainFinal) throw e;
+      body = plainFinal;
+      return cleanUp();
+    }
+  };
   const side = Promise.all([
     onPosted?.(ts),
     (async () => {

@@ -97,8 +97,15 @@ const richTextBlockElementToMrkdwn = (
       );
     case "rich_text_section":
       return element.elements.map(richTextElementToMrkdwn).join("");
-    default:
-      return "";
+    default: {
+      const { type, elements } = element as {
+        type: string;
+        elements?: Slack.types.RichTextElement[];
+      };
+      if (type.includes("divider")) return "———\n";
+      if (!elements) return "";
+      return `*${elements.map(richTextElementToMrkdwn).join("").trim()}*\n`;
+    }
   }
 };
 
